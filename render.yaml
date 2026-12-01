@@ -19,6 +19,6 @@ services:
         sync: false
       # OJO: el código lee AREAS (no AEMET_AREAS)
       - key: AREAS
-        value: "61,72,77"
+        value: "61,77"
       - key: CACHE_TTL_SECONDS
         value: "8100"

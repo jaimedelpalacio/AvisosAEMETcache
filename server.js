@@ -20,12 +20,38 @@ const AEMET_BASE_URL = process.env.AEMET_BASE_URL || 'https://opendata.aemet.es'
 const CRON_TOKEN = process.env.RENDER_CRON_TOKEN || '';
 const CACHE_TTL_SECONDS = parseInt(process.env.CACHE_TTL_SECONDS || '1200', 10); // 20 min por defecto
 const AREAS = (process.env.AREAS || '').split(',').map(s => s.trim()).filter(Boolean); // p.ej. "61,62,63"
+// Ahorro de descargas: si AEMET devuelve la misma URL de "datos" que la última vez, no se vuelve a
+// descargar el paquete. DESACTIVADO por defecto (modo observación): se descarga siempre, como hasta
+// ahora, y solo se apunta en el log si la URL y el contenido coinciden con los de la última descarga
+// correcta del área. Se activa con SKIP_UNCHANGED_DOWNLOAD=1 cuando el log demuestre que un contenido
+// nuevo trae siempre una URL nueva.
+const SKIP_UNCHANGED_DOWNLOAD = /^(1|true)$/i.test(String(process.env.SKIP_UNCHANGED_DOWNLOAD || '').trim());
+// Con el ahorro activo, aunque la URL no cambie se vuelve a descargar cada cierto tiempo (2 h por
+// defecto). Acota lo que tardaría en entrar un contenido nuevo si la suposición fallara: con el cron
+// cada 30 min, entre 2 h y 2 h 30. Un valor no numérico, 0 o negativo equivale a descargar siempre.
+const FORCE_DOWNLOAD_SECONDS = (() => {
+  const n = Number(String(process.env.FORCE_DOWNLOAD_SECONDS || '').trim() || '7200');
+  return Number.isFinite(n) && n > 0 ? n : 0;
+})();
 
 app.use(express.json({ limit: '4mb' }));
 
 // ========================= CACHÉ EN MEMORIA (por zona) =========================
 // Mapa zona (6 dígitos) -> { payload:{ query, ficheros, avisos }, fetchedAt:number(ms), stale:boolean }
 const cacheZona = new Map();
+
+// ========================= ÚLTIMO PAQUETE PROCESADO (por área) =================
+// Mapa área (2 dígitos) -> { urlDatos, huella, descargadoMs, filesCount, zones }
+// Solo se apuntan descargas con avisos legibles: una respuesta vacía o ilegible es un fallo de
+// descarga y no llega hasta aquí.
+// La URL de "datos" que devuelve AEMET lleva en el nombre la hora en que elaboró el paquete, y se
+// repite de un refresco a otro mientras no lo reelabora. SUPOSICIÓN SIN DEMOSTRAR: que un contenido
+// nuevo trae siempre una URL nueva. Por eso en cada descarga se guarda una huella del contenido y se
+// compara con la anterior: el log [PAQUETE] deja constancia de cada caso.
+const ultimoPaquete = new Map();
+// Pasa a false si alguna vez la misma URL trae un contenido distinto: desde ese momento se descarga
+// siempre, aunque el ahorro esté activado.
+let urlFiable = true;
 
 // ========================= ESTADO GLOBAL DE INGESTA (para /health) =============
 const ingestState = {
@@ -66,6 +92,7 @@ function explainError(msg) {
   if (m.includes('http 429')) return 'Límite de peticiones superado (429).';
   if (m.includes('abort') || m.includes('timeout')) return 'Tiempo de espera agotado al contactar con AEMET.';
   if (m.includes('fetch failed')) return 'Fallo de red al contactar con AEMET.';
+  if (m.includes('sin avisos legibles')) return 'AEMET devolvió un fichero de datos vacío o ilegible.';
   if (m.includes('sin "datos"') || m.includes("sin 'datos'")) return 'Catálogo de AEMET sin campo "datos".';
   if (m.includes('invalid xml') || m.includes('unexpected') || m.includes('xml')) return 'XML de AEMET inválido o corrupto.';
   if (m.includes('gzip') || m.includes('tar') || m.includes('des...mpres')) return 'Fichero TAR/XML corrupto o no descomprimible.';
@@ -349,11 +376,32 @@ async function refreshArea(area) {
   const urlDatos = cat?.datos;
   if (!urlDatos) throw new Error('Respuesta de AEMET sin "datos".');
 
+  const previo = ultimoPaquete.get(area);
+  const mismaUrl = !!previo && previo.urlDatos === urlDatos;
+  const paquete = redactKey(String(urlDatos)).split('/').pop(); // nombre del paquete, para el log
+
+  // Solo con el ahorro activado: mismo paquete que la última descarga correcta => no se descarga. Se
+  // renueva la marca de tiempo de las zonas del área, para que sigan constando como recién comprobadas.
+  if (SKIP_UNCHANGED_DOWNLOAD && urlFiable && mismaUrl
+      && (nowMs() - previo.descargadoMs) / 1000 < FORCE_DOWNLOAD_SECONDS) {
+    const areaCode = String(area).padStart(2, '0');
+    const ahoraMs = nowMs();
+    const ahoraIso = new Date(ahoraMs).toISOString();
+    for (const [zona, entry] of cacheZona.entries()) {
+      if (!zona.startsWith(areaCode)) continue;
+      entry.fetchedAt = ahoraMs;
+      if (entry.payload?.query) entry.payload.query.last_success_at = ahoraIso;
+    }
+    console.log(`[PAQUETE] area=${area} paquete=${paquete} url=igual descarga=no`);
+    return { area, unchanged: true, filesCount: previo.filesCount, zones: previo.zones, ms: nowMs() - startedMs };
+  }
+
   const dataBuf = await tryFetchBuffer(urlDatos);
 
   // Extraemos (TAR o XML suelto)
   let entries = [];
   let isTar = true;
+  let alertasXmlSuelto = 0; // solo si la descarga no es un tar: cuántas alertas CAP traía
   try {
     const maybeGz = await gunzipIfNeeded(dataBuf);
     try { entries = await extractTarEntries(maybeGz); isTar = true; }
@@ -435,6 +483,9 @@ async function refreshArea(area) {
     const xml = decodeToString(entries[0].buffer);
     const parsedWithAreas = parseCap_FOR_MATCHING(xml);
     const parsedWithoutAreas = parseCapXmlWithoutAreas(xml);
+    // Solo cuenta si de verdad es un XML (empieza por "<"): un tar cortado a medias cae aquí y el
+    // parser, que es tolerante, llegaría a leer una alerta sin cerrar.
+    alertasXmlSuelto = /^﻿?\s*</.test(xml) ? parsedWithoutAreas.length : 0;
     const areaCode = String(area).padStart(2, '0');
     const posiblesZonas = new Set();
 
@@ -474,6 +525,19 @@ async function refreshArea(area) {
     }
   }
 
+  // ================== LA DESCARGA TIENE QUE TRAER AVISOS LEGIBLES ==================
+  // Un paquete de AEMET trae siempre ficheros XML, también cuando todos los avisos son verdes. Una
+  // respuesta 200 con el cuerpo vacío o con otra cosa (HTML de error, JSON, un tar sin XML) NO es
+  // "un área sin avisos": es una descarga fallida. Se lanza el error ANTES de tocar la caché, que se
+  // queda como estaba. (Antes se tomaba por una foto vacía y borraba los avisos vigentes del área
+  // hasta el refresco siguiente.)
+  const descargaLegible = isTar
+    ? entries.some(e => e.name.toLowerCase().endsWith('.xml'))
+    : alertasXmlSuelto > 0;
+  if (!descargaLegible) {
+    throw new Error(`Datos de AEMET sin avisos legibles (${dataBuf.length} bytes): no es un tar con XML ni un XML CAP.`);
+  }
+
   // ================== CAMBIO MINIMO: COMMIT FINAL A CACHÉ POR ZONA ==================
   for (const [zona, acc] of pendingByZona.entries()) {
     const ficherosFiltrados = acc.usedFiles.size
@@ -504,7 +568,26 @@ async function refreshArea(area) {
     }
   }
 
-  return { area, filesCount: isTar ? (entries?.length || 0) : 1, zones: pendingByZona.size, ms: nowMs() - startedMs };
+  // Huella del contenido descargado: nombre y sha1 de cada fichero, sin depender del orden.
+  const huella = sha1(Buffer.from(entries.map(e => `${e.name}:${e.sha1}`).sort().join('\n')));
+  const filesCount = isTar ? (entries?.length || 0) : 1;
+  const urlTxt = !previo ? 'primera' : (mismaUrl ? 'igual' : 'distinta');
+  const contenidoTxt = !previo ? 'primero' : (previo.huella === huella ? 'igual' : 'distinto');
+  console.log(`[PAQUETE] area=${area} paquete=${paquete} url=${urlTxt} contenido=${contenidoTxt} descarga=si`
+    + ` tar=${isTar ? 'si' : 'no'} ficheros=${filesCount} zonas=${pendingByZona.size}`
+    + ` bytes=${dataBuf.length} huella=${huella.slice(0, 8)}`);
+  if (mismaUrl && previo.huella !== huella) {
+    // La suposición no se cumple: no se vuelve a omitir ninguna descarga en este proceso.
+    urlFiable = false;
+    console.error(`[PAQUETE] ATENCION area=${area}: la misma URL ha traido un contenido distinto; no se omitiran descargas`);
+  }
+
+  // Se apunta el paquete solo al final, con la caché ya escrita: si la descarga falla, llega vacía
+  // o ilegible, o el procesado lanza un error, no se apunta nada y el siguiente refresco lo vuelve
+  // a descargar. Por eso lo apuntado es siempre una descarga con avisos legibles.
+  ultimoPaquete.set(area, { urlDatos, huella, descargadoMs: nowMs(), filesCount, zones: pendingByZona.size });
+
+  return { area, filesCount, zones: pendingByZona.size, ms: nowMs() - startedMs };
 
   // ================== upsertZona: ACUMULA EN pendingByZona ==================
   function upsertZona(zona, nuevosAvisos, fileList, ctxQuery) {
@@ -713,6 +796,11 @@ app.use((err, req, res, next) => {
 // ========================= ARRANQUE ============================================
 app.listen(PORT, () => {
   console.log(`AEMET avisos por zona – caché escuchando en :${PORT}`);
+  console.log(`[PAQUETE] ahorro de descargas: ${!SKIP_UNCHANGED_DOWNLOAD
+    ? 'desactivado (modo observación: se descarga siempre)'
+    : (FORCE_DOWNLOAD_SECONDS > 0
+      ? `ACTIVADO (descarga forzada cada ${FORCE_DOWNLOAD_SECONDS} s)`
+      : 'activado, pero FORCE_DOWNLOAD_SECONDS no es mayor que 0: se descarga siempre')}`);
   // Precarga: tras un deploy/reinicio la caché en memoria queda vacía; en vez de
   // esperar al siguiente cron (hasta 30 min de 503 cache_miss), refrescamos ya.
   if (AEMET_API_KEY && AREAS.length) {
