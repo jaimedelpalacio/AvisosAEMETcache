@@ -22,3 +22,19 @@ services:
         value: "61,77"
       - key: CACHE_TTL_SECONDS
         value: "8100"
+      # Ahorro de descargas (ver server.js): si AEMET devuelve la misma URL de "datos" que en la
+      # última descarga correcta del área, y ese paquete ya está confirmado por otra descarga igual
+      # hecha al menos 20 min después de la primera (CONFIRM_MIN_SECONDS, 1200 por defecto), no se
+      # vuelve a bajar. Encendido el 7-dic-2026 tras medirlo en producción del 1 al 6-dic: 17
+      # cambios de contenido, los 17 con URL nueva. Si la misma URL trae alguna vez un contenido
+      # distinto, deja de omitir descargas hasta el siguiente reinicio (cada despliegue lo es).
+      # Para volver al modo observación (descargar siempre): poner el valor a "0" en este fichero.
+      - key: SKIP_UNCHANGED_DOWNLOAD
+        value: "1"
+      # Aunque la URL no cambie, se vuelve a descargar pasado este tiempo. 6900 s y no 7200 para
+      # que, con el cron cada 30 min, toque normalmente en el cuarto refresco (2 h): con 7200 justos
+      # al cuarto le faltaría lo que tardó la descarga anterior y se iría al quinto (2 h 30). Si la
+      # descarga anterior no cayó en un cron (por ejemplo, en otra llamada a /admin/refresh-all),
+      # puede seguir yéndose al quinto: el plazo real es de entre 2 h y 2 h 30.
+      - key: FORCE_DOWNLOAD_SECONDS
+        value: "6900"

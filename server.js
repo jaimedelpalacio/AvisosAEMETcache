@@ -20,11 +20,12 @@ const AEMET_BASE_URL = process.env.AEMET_BASE_URL || 'https://opendata.aemet.es'
 const CRON_TOKEN = process.env.RENDER_CRON_TOKEN || '';
 const CACHE_TTL_SECONDS = parseInt(process.env.CACHE_TTL_SECONDS || '1200', 10); // 20 min por defecto
 const AREAS = (process.env.AREAS || '').split(',').map(s => s.trim()).filter(Boolean); // p.ej. "61,62,63"
-// Ahorro de descargas: si AEMET devuelve la misma URL de "datos" que la última vez, no se vuelve a
-// descargar el paquete. DESACTIVADO por defecto (modo observación): se descarga siempre, como hasta
-// ahora, y solo se apunta en el log si la URL y el contenido coinciden con los de la última descarga
-// correcta del área. Se activa con SKIP_UNCHANGED_DOWNLOAD=1 cuando el log demuestre que un contenido
-// nuevo trae siempre una URL nueva.
+// Ahorro de descargas: si AEMET devuelve la misma URL de "datos" que la última vez, y ese paquete ya
+// está confirmado (ver CONFIRM_MIN_SECONDS) y dentro de plazo (ver FORCE_DOWNLOAD_SECONDS), no se
+// vuelve a descargar. DESACTIVADO por defecto (modo observación): se descarga siempre y solo se
+// apunta en el log si la URL y el contenido coinciden con los de la última descarga correcta del
+// área. Se activa con SKIP_UNCHANGED_DOWNLOAD=1. Antes de activarlo en producción se midió con ese
+// log (1 a 6-dic-2026): 17 cambios de contenido, los 17 con URL nueva.
 const SKIP_UNCHANGED_DOWNLOAD = /^(1|true)$/i.test(String(process.env.SKIP_UNCHANGED_DOWNLOAD || '').trim());
 // Con el ahorro activo, aunque la URL no cambie se vuelve a descargar cada cierto tiempo (2 h por
 // defecto). Acota lo que tardaría en entrar un contenido nuevo si la suposición fallara: con el cron
@@ -32,6 +33,18 @@ const SKIP_UNCHANGED_DOWNLOAD = /^(1|true)$/i.test(String(process.env.SKIP_UNCHA
 const FORCE_DOWNLOAD_SECONDS = (() => {
   const n = Number(String(process.env.FORCE_DOWNLOAD_SECONDS || '').trim() || '7200');
   return Number.isFinite(n) && n > 0 ? n : 0;
+})();
+// Con el ahorro activo, un paquete no se da por confirmado hasta que una descarga posterior de la
+// misma URL trae el mismo contenido, y esa descarga tiene que llegar al menos este tiempo después
+// de la primera (20 min por defecto: con el cron cada 30 min, la confirma el primer refresco que
+// llegue 20 min o más después, y no vale una llamada hecha antes). La separación evita dar por bueno un paquete
+// incompleto que AEMET sirva igual dos veces en pocos minutos (precarga del arranque + cron, o cron
+// + otra llamada a /admin/refresh*). 0 = sin separación; un valor no numérico o negativo equivale
+// al valor por defecto.
+const CONFIRM_MIN_SECONDS = (() => {
+  const txt = String(process.env.CONFIRM_MIN_SECONDS || '').trim();
+  const n = txt === '' ? 1200 : Number(txt);
+  return Number.isFinite(n) && n >= 0 ? n : 1200;
 })();
 
 app.use(express.json({ limit: '4mb' }));
@@ -41,13 +54,19 @@ app.use(express.json({ limit: '4mb' }));
 const cacheZona = new Map();
 
 // ========================= ÚLTIMO PAQUETE PROCESADO (por área) =================
-// Mapa área (2 dígitos) -> { urlDatos, huella, descargadoMs, filesCount, zones }
+// Mapa área (2 dígitos) -> { urlDatos, huella, descargadoMs, vistaMs, filesCount, zones, confirmada }
 // Solo se apuntan descargas con avisos legibles: una respuesta vacía o ilegible es un fallo de
 // descarga y no llega hasta aquí.
 // La URL de "datos" que devuelve AEMET lleva en el nombre la hora en que elaboró el paquete, y se
-// repite de un refresco a otro mientras no lo reelabora. SUPOSICIÓN SIN DEMOSTRAR: que un contenido
-// nuevo trae siempre una URL nueva. Por eso en cada descarga se guarda una huella del contenido y se
-// compara con la anterior: el log [PAQUETE] deja constancia de cada caso.
+// repite de un refresco a otro mientras no lo reelabora. El ahorro se apoya en que un contenido
+// nuevo trae siempre una URL nueva (medido, no garantizado por AEMET). Por eso en cada descarga se
+// guarda una huella del contenido y se compara con la anterior: el log [PAQUETE] deja constancia.
+// "vistaMs" = cuándo se descargó por primera vez ese contenido con esa URL.
+// "confirmada" = una descarga correcta posterior de esa URL, hecha CONFIRM_MIN_SECONDS o más después
+// de la primera, trajo el mismo contenido (las descargas fallidas entre medias no cuentan). Mientras
+// no lo esté no se omite ninguna descarga: así, si la primera descarga de un paquete nuevo llega
+// incompleta pero legible (un tar cortado justo entre dos ficheros), un refresco posterior la vuelve
+// a bajar y la corrige, igual que cuando se descarga siempre.
 const ultimoPaquete = new Map();
 // Pasa a false si alguna vez la misma URL trae un contenido distinto: desde ese momento se descarga
 // siempre, aunque el ahorro esté activado.
@@ -380,9 +399,10 @@ async function refreshArea(area) {
   const mismaUrl = !!previo && previo.urlDatos === urlDatos;
   const paquete = redactKey(String(urlDatos)).split('/').pop(); // nombre del paquete, para el log
 
-  // Solo con el ahorro activado: mismo paquete que la última descarga correcta => no se descarga. Se
-  // renueva la marca de tiempo de las zonas del área, para que sigan constando como recién comprobadas.
-  if (SKIP_UNCHANGED_DOWNLOAD && urlFiable && mismaUrl
+  // Solo con el ahorro activado: mismo paquete que la última descarga correcta, ya confirmado por una
+  // segunda descarga igual => no se descarga. Se renueva la marca de tiempo de las zonas del área,
+  // para que sigan constando como recién comprobadas.
+  if (SKIP_UNCHANGED_DOWNLOAD && urlFiable && mismaUrl && previo.confirmada
       && (nowMs() - previo.descargadoMs) / 1000 < FORCE_DOWNLOAD_SECONDS) {
     const areaCode = String(area).padStart(2, '0');
     const ahoraMs = nowMs();
@@ -573,9 +593,17 @@ async function refreshArea(area) {
   const filesCount = isTar ? (entries?.length || 0) : 1;
   const urlTxt = !previo ? 'primera' : (mismaUrl ? 'igual' : 'distinta');
   const contenidoTxt = !previo ? 'primero' : (previo.huella === huella ? 'igual' : 'distinto');
+  // Mismo paquete que la descarga anterior: misma URL y mismo contenido. vistaMs se conserva mientras
+  // lo sea; con una URL o un contenido nuevos vuelve a empezar.
+  const mismoPaquete = mismaUrl && previo.huella === huella;
+  const vistaMs = mismoPaquete ? previo.vistaMs : nowMs();
+  // Confirmada (ver ultimoPaquete): mismo paquete, y han pasado CONFIRM_MIN_SECONDS o más desde su
+  // primera descarga. Una vez confirmado, lo sigue estando mientras no cambie.
+  const confirmada = mismoPaquete
+    && (previo.confirmada || (nowMs() - previo.vistaMs) / 1000 >= CONFIRM_MIN_SECONDS);
   console.log(`[PAQUETE] area=${area} paquete=${paquete} url=${urlTxt} contenido=${contenidoTxt} descarga=si`
     + ` tar=${isTar ? 'si' : 'no'} ficheros=${filesCount} zonas=${pendingByZona.size}`
-    + ` bytes=${dataBuf.length} huella=${huella.slice(0, 8)}`);
+    + ` bytes=${dataBuf.length} huella=${huella.slice(0, 8)} confirmado=${confirmada ? 'si' : 'no'}`);
   if (mismaUrl && previo.huella !== huella) {
     // La suposición no se cumple: no se vuelve a omitir ninguna descarga en este proceso.
     urlFiable = false;
@@ -585,7 +613,7 @@ async function refreshArea(area) {
   // Se apunta el paquete solo al final, con la caché ya escrita: si la descarga falla, llega vacía
   // o ilegible, o el procesado lanza un error, no se apunta nada y el siguiente refresco lo vuelve
   // a descargar. Por eso lo apuntado es siempre una descarga con avisos legibles.
-  ultimoPaquete.set(area, { urlDatos, huella, descargadoMs: nowMs(), filesCount, zones: pendingByZona.size });
+  ultimoPaquete.set(area, { urlDatos, huella, descargadoMs: nowMs(), vistaMs, filesCount, zones: pendingByZona.size, confirmada });
 
   return { area, filesCount, zones: pendingByZona.size, ms: nowMs() - startedMs };
 
@@ -799,7 +827,7 @@ app.listen(PORT, () => {
   console.log(`[PAQUETE] ahorro de descargas: ${!SKIP_UNCHANGED_DOWNLOAD
     ? 'desactivado (modo observación: se descarga siempre)'
     : (FORCE_DOWNLOAD_SECONDS > 0
-      ? `ACTIVADO (descarga forzada cada ${FORCE_DOWNLOAD_SECONDS} s)`
+      ? `ACTIVADO (descarga forzada cada ${FORCE_DOWNLOAD_SECONDS} s; confirmación con ${CONFIRM_MIN_SECONDS} s de separación)`
       : 'activado, pero FORCE_DOWNLOAD_SECONDS no es mayor que 0: se descarga siempre')}`);
   // Precarga: tras un deploy/reinicio la caché en memoria queda vacía; en vez de
   // esperar al siguiente cron (hasta 30 min de 503 cache_miss), refrescamos ya.
