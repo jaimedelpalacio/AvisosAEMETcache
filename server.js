@@ -71,6 +71,11 @@ const ultimoPaquete = new Map();
 // Pasa a false si alguna vez la misma URL trae un contenido distinto: desde ese momento se descarga
 // siempre, aunque el ahorro esté activado.
 let urlFiable = true;
+// Último refresco bueno de cada área (código de 2 cifras -> ms). Con él, /avisos responde «sin avisos,
+// comprobado a tal hora» (200 con lista vacía) para una zona del área que no tiene entrada en la caché,
+// en vez de 503 «cache_miss»: así quien lo consume ve la hora del dato y sabe si es viejo (con AEMET
+// caída, la hora no avanza). Sin ningún refresco bueno del área desde el arranque, sigue el 503.
+const areaOkMs = new Map();
 
 // ========================= ESTADO GLOBAL DE INGESTA (para /health) =============
 const ingestState = {
@@ -413,6 +418,7 @@ async function refreshArea(area) {
       if (entry.payload?.query) entry.payload.query.last_success_at = ahoraIso;
     }
     console.log(`[PAQUETE] area=${area} paquete=${paquete} url=igual descarga=no`);
+    areaOkMs.set(areaCode, ahoraMs);
     return { area, unchanged: true, filesCount: previo.filesCount, zones: previo.zones, ms: nowMs() - startedMs };
   }
 
@@ -614,6 +620,7 @@ async function refreshArea(area) {
   // o ilegible, o el procesado lanza un error, no se apunta nada y el siguiente refresco lo vuelve
   // a descargar. Por eso lo apuntado es siempre una descarga con avisos legibles.
   ultimoPaquete.set(area, { urlDatos, huella, descargadoMs: nowMs(), vistaMs, filesCount, zones: pendingByZona.size, confirmada });
+  areaOkMs.set(String(area).padStart(2, '0'), nowMs());
 
   return { area, filesCount, zones: pendingByZona.size, ms: nowMs() - startedMs };
 
@@ -697,7 +704,20 @@ app.get('/avisos', (req, res) => {
     assertZona(zona);
 
     const entry = cacheZona.get(zona);
-    if (!entry) return res.status(503).json({ error: 'cache_miss', zona });
+    if (!entry) {
+      // Zona sin entrada: si su área se ha refrescado bien, es que no tiene avisos (en ese refresco).
+      const areaCode = zona.slice(0, 2);
+      const okMs = AREAS.some(a => String(a).padStart(2, '0') === areaCode) ? areaOkMs.get(areaCode) : undefined;
+      if (okMs === undefined) return res.status(503).json({ error: 'cache_miss', zona });
+      const expired = isExpired({ fetchedAt: okMs });
+      return res.json({
+        query: { zona, sin_avisos: true },
+        ficheros: [],
+        avisos: [],
+        stale: expired,
+        cache: { fetched_at: new Date(okMs).toISOString(), ttl_seconds: CACHE_TTL_SECONDS, expired }
+      });
+    }
 
     const expired = isExpired(entry);
     const payload = {
