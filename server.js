@@ -17,6 +17,21 @@ const PORT = process.env.PORT || 3000;
 const UA = 'MT-Neo-Avisos-Zona/2.x';
 const AEMET_API_KEY = process.env.AEMET_API_KEY || '';
 const AEMET_BASE_URL = process.env.AEMET_BASE_URL || 'https://opendata.aemet.es';
+// Segunda vía: los canales públicos de avisos de la web de AEMET (RSS por área, sin clave), que enlazan
+// el mismo paquete que OpenData. Ver DOS VÍAS más abajo. AEMET_WEB_URL vacía = solo OpenData.
+const AEMET_WEB_URL = (process.env.AEMET_WEB_URL ?? 'https://www.aemet.es').trim().replace(/\/+$/, '');
+// Cuando una vía ya ha contestado, cuánto se espera a la otra antes de seguir sin ella.
+const ESPERA_OTRA_VIA_MS = (() => {
+  const n = Number(String(process.env.ESPERA_OTRA_VIA_MS || '').trim() || '15000');
+  return Number.isFinite(n) && n >= 0 ? n : 15000;
+})();
+// Cada cuánto se mira si la web ha publicado un paquete nuevo, para no esperar al cron (cada 30 min).
+// 300 s por defecto; 0 = no se vigila.
+const VIGILA_WEB_SEGUNDOS = (() => {
+  const txt = String(process.env.VIGILA_WEB_SEGUNDOS || '').trim();
+  const n = txt === '' ? 300 : Number(txt);
+  return Number.isFinite(n) && n >= 0 ? n : 300;
+})();
 const CRON_TOKEN = process.env.RENDER_CRON_TOKEN || '';
 const CACHE_TTL_SECONDS = parseInt(process.env.CACHE_TTL_SECONDS || '1200', 10); // 20 min por defecto
 const AREAS = (process.env.AREAS || '').split(',').map(s => s.trim()).filter(Boolean); // p.ej. "61,62,63"
@@ -54,7 +69,7 @@ app.use(express.json({ limit: '4mb' }));
 const cacheZona = new Map();
 
 // ========================= ÚLTIMO PAQUETE PROCESADO (por área) =================
-// Mapa área (2 dígitos) -> { urlDatos, huella, descargadoMs, vistaMs, filesCount, zones, confirmada }
+// Mapa área (2 dígitos) -> { via, elaborado, urlDatos, huella, descargadoMs, vistaMs, filesCount, zones, confirmada }
 // Solo se apuntan descargas con avisos legibles: una respuesta vacía o ilegible es un fallo de
 // descarga y no llega hasta aquí.
 // La URL de "datos" que devuelve AEMET lleva en el nombre la hora en que elaboró el paquete, y se
@@ -76,6 +91,17 @@ let urlFiable = true;
 // en vez de 503 «cache_miss»: así quien lo consume ve la hora del dato y sabe si es viejo (con AEMET
 // caída, la hora no avanza). Sin ningún refresco bueno del área desde el arranque, sigue el 503.
 const areaOkMs = new Map();
+// Cómo ha ido cada vía en cada área (área -> { opendata: {...}, web: {...} }), para /health: si una
+// falla y la otra no, el servicio sigue bien y sin esto no se vería.
+const estadoVias = new Map();
+function anotaVia(area, via, error, elaborado) {
+  if (!estadoVias.has(area)) estadoVias.set(area, {});
+  const porVia = estadoVias.get(area);
+  const v = porVia[via] || (porVia[via] = { ok: null, last_ok: null, last_error_at: null, last_error: null, elaborado: null });
+  const iso = new Date().toISOString();
+  if (error) { v.ok = false; v.last_error_at = iso; v.last_error = error; }
+  else { v.ok = true; v.last_ok = iso; v.elaborado = elaborado ? new Date(elaborado).toISOString() : null; }
+}
 
 // ========================= ESTADO GLOBAL DE INGESTA (para /health) =============
 const ingestState = {
@@ -110,6 +136,7 @@ function errMsg(e) { return redactKey(String(e?.message || e)); }
 function explainError(msg) {
   if (!msg) return null;
   const m = String(msg).toLowerCase();
+  if (m.includes('canal web de aemet sin')) return 'Ninguna de las dos vías de AEMET da los avisos.';
   if (m.includes('http 503')) return 'AEMET no disponible (503 temporal).';
   if (m.includes('http 404')) return 'Recurso de AEMET no encontrado (404).';
   if (m.includes('http 500')) return 'Fallo interno en AEMET (500).';
@@ -140,46 +167,53 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
  * (1) NUEVO: fetch con reintentos exponenciales + jitter y timeout por intento
  * - retries: nº de reintentos (además del primer intento)
  * - baseDelayMs: backoff base (se multiplica por 2^intento)
- * - timeoutMs: tiempo máximo por intento
+ * - timeoutMs: tiempo máximo por intento, incluida la lectura del cuerpo
+ * - leer: cómo se lee el cuerpo (res => valor). Va dentro del tiempo máximo: si no, una respuesta que
+ *   empieza y se queda colgada a medias bloquearía el refresco y no se llegaría a usar la otra vía.
+ * - corte: AbortSignal opcional; al activarse se abandona la petición y no se reintenta.
  */
-async function fetchWithRetry(url, opts = {}, { retries = 4, baseDelayMs = 400, timeoutMs = 10000 } = {}) {
+async function fetchWithRetry(url, opts = {}, { retries = 4, baseDelayMs = 400, timeoutMs = 10000, leer, corte } = {}) {
   for (let attempt = 0; attempt <= retries; attempt++) {
+    if (corte?.aborted) throw new Error('petición abandonada');
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(new Error('timeout')), timeoutMs);
+    const alCortar = () => ctrl.abort(new Error('petición abandonada'));
+    corte?.addEventListener('abort', alCortar, { once: true });
     try {
       const res = await fetch(url, {
         ...opts,
         headers: { 'user-agent': UA, ...(opts.headers || {}) },
         signal: ctrl.signal
       });
-      clearTimeout(timer);
       if (!res.ok) {
         const e = new Error(`HTTP ${res.status} al pedir ${redactKey(url)}`);
         e.httpStatus = res.status;
         throw e;
       }
-      return res; // OK
+      return leer ? await leer(res) : res; // OK
     } catch (err) {
-      clearTimeout(timer);
       // 429 = cuota agotada: reintentar solo agrava el problema, propagamos ya
       if (err?.httpStatus === 429) throw err;
-      if (attempt === retries) throw err; // último intento, propaga
-      const jitter = Math.floor(Math.random() * 250);
-      const delay = baseDelayMs * Math.pow(2, attempt) + jitter;
-      await sleep(delay);
-      // reintenta
+      if (attempt === retries || corte?.aborted) throw err; // último intento, propaga
+    } finally {
+      clearTimeout(timer);
+      corte?.removeEventListener('abort', alCortar);
     }
+    const jitter = Math.floor(Math.random() * 250);
+    await sleep(baseDelayMs * Math.pow(2, attempt) + jitter);
+    // reintenta
   }
 }
 
 // (1) CAMBIO: usar fetchWithRetry en estos helpers
-async function tryFetchJSON(url, opts = {}) {
-  const r = await fetchWithRetry(url, opts, { retries: 4, baseDelayMs: 400, timeoutMs: 10000 });
-  return r.json();
+function tryFetchJSON(url, corte) {
+  return fetchWithRetry(url, {}, { retries: 4, baseDelayMs: 400, timeoutMs: 10000, leer: r => r.json(), corte });
 }
-async function tryFetchBuffer(url, opts = {}) {
-  const r = await fetchWithRetry(url, opts, { retries: 4, baseDelayMs: 400, timeoutMs: 12000 });
-  return Buffer.from(await r.arrayBuffer());
+function tryFetchText(url, corte) {
+  return fetchWithRetry(url, {}, { retries: 4, baseDelayMs: 400, timeoutMs: 10000, leer: r => r.text(), corte });
+}
+function tryFetchBuffer(url, retries = 4) {
+  return fetchWithRetry(url, {}, { retries, baseDelayMs: 400, timeoutMs: 12000, leer: async r => Buffer.from(await r.arrayBuffer()) });
 }
 
 // ========================= TAR / GZIP ==========================================
@@ -389,16 +423,155 @@ function extractAreaDescsForZona(parsedAlertWITH_AREAS, zona) {
 function isGenericCCAAFileName(fileName) { return /AFAZ\d{2}VV/i.test(fileName); }
 function fileMatchesZonaByName(fileName, zona) { const m = fileName.match(/AFAZ(\d{6})/i); return !!(m && m[1] === zona); }
 
-// ========================= REFRESCO DE ÁREA ====================================
-async function refreshArea(area) {
-  if (!AEMET_API_KEY) throw new Error('Falta AEMET_API_KEY en el entorno.');
-  const startedMs = nowMs();
-  // ⚠️ Mantenemos tu URL de catálogo tal cual (no se toca nada más aquí salvo el agregado por zona)
-  const urlCatalogo = `${AEMET_BASE_URL}/opendata/api/avisos_cap/ultimoelaborado/area/${area}?api_key=${encodeURIComponent(AEMET_API_KEY)}`;
+// ========================= DOS VÍAS PARA EL MISMO PAQUETE =======================
+// AEMET publica cada paquete de avisos en dos sitios: OpenData (con clave) y los canales RSS de su web
+// (sin clave). Comprobado el 1-ene-2027, con OpenData caída desde el día anterior: los 24 ficheros de la
+// última descarga de OpenData eran idénticos byte a byte a los de la web. En cada refresco se pregunta a
+// las dos y se usa el paquete más reciente, según la hora de elaboración que lleva en el nombre
+// (Z_CAP_C_LEMM_AAAAMMDDhhmmss_AFACnn, en UTC). Con la misma hora, OpenData.
+function horaPaquete(texto, area) {
+  const m = String(texto).match(new RegExp(`Z_CAP_C_LEMM_(\\d{4})(\\d\\d)(\\d\\d)(\\d\\d)(\\d\\d)(\\d\\d)_AFAC${area}(?!\\d)`));
+  if (!m) return null;
+  const t = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+  // Una hora futura sería un error de AEMET: darla por buena impediría aceptar los paquetes siguientes.
+  return t > nowMs() + 3600 * 1000 ? null : t;
+}
 
-  const cat = await tryFetchJSON(urlCatalogo);
-  const urlDatos = cat?.datos;
-  if (!urlDatos) throw new Error('Respuesta de AEMET sin "datos".');
+async function anuncioOpenData(area, corte) {
+  if (!AEMET_API_KEY) throw new Error('Falta AEMET_API_KEY en el entorno.');
+  const urlCatalogo = `${AEMET_BASE_URL}/opendata/api/avisos_cap/ultimoelaborado/area/${area}?api_key=${encodeURIComponent(AEMET_API_KEY)}`;
+  const cat = await tryFetchJSON(urlCatalogo, corte);
+  if (!cat?.datos) throw new Error('Respuesta de AEMET sin "datos".');
+  return { via: 'opendata', urlCatalogo, urlDatos: cat.datos, urlMetadatos: cat.metadatos || null, elaborado: horaPaquete(cat.datos, area) };
+}
+
+async function anuncioWeb(area, corte) {
+  const base = `${AEMET_WEB_URL}/documentos_d/eltiempo/prediccion/avisos`;
+  const urlCatalogo = `${base}/rss/CAP_AFAC${area}_RSS.xml`;
+  const rss = await tryFetchText(urlCatalogo, corte);
+  // Del canal solo se toma el nombre del paquete completo del área; la dirección se compone aquí.
+  let mejor = null;
+  for (const nombre of rss.match(new RegExp(`Z_CAP_C_LEMM_\\d{14}_AFAC${area}\\.tar\\.gz`, 'g')) || []) {
+    const elaborado = horaPaquete(nombre, area);
+    if (elaborado !== null && (!mejor || elaborado > mejor.elaborado)) mejor = { nombre, elaborado };
+  }
+  if (!mejor) throw new Error('Canal web de AEMET sin el paquete del área.');
+  return { via: 'web', urlCatalogo, urlDatos: `${base}/cap/${mejor.nombre}`, urlMetadatos: null, elaborado: mejor.elaborado };
+}
+
+const VIAS = [['opendata', anuncioOpenData], ...(AEMET_WEB_URL ? [['web', anuncioWeb]] : [])];
+
+// Pregunta a las vías a la vez. Espera a que contesten todas, pero desde que una contesta bien solo da
+// ESPERA_OTRA_VIA_MS a la otra: con OpenData colgada, sus reintentos tardarían cerca de un minuto por área.
+async function buscarAnuncios(area) {
+  const anuncios = [];
+  const errores = new Map();
+  const corte = new AbortController();
+  let hayUno;
+  const primero = new Promise(r => { hayUno = r; });
+  let cerrado = false;
+  const todas = Promise.all(VIAS.map(async ([via, buscar]) => {
+    try {
+      const a = await buscar(area, corte.signal);
+      if (!cerrado) { anuncios.push(a); hayUno(); }
+    } catch (e) {
+      if (!cerrado) errores.set(via, errMsg(e));
+    }
+  }));
+  await Promise.race([todas, primero]);
+  let reloj;
+  await Promise.race([todas, new Promise(r => { reloj = setTimeout(r, ESPERA_OTRA_VIA_MS); })]);
+  clearTimeout(reloj);
+  cerrado = true;
+  corte.abort();
+  for (const [via] of VIAS) {
+    if (!errores.has(via) && !anuncios.some(a => a.via === via)) {
+      errores.set(via, `timeout: sin respuesta ${ESPERA_OTRA_VIA_MS / 1000} s después de contestar la otra vía`);
+    }
+  }
+  return { anuncios, errores };
+}
+
+// ========================= REFRESCO DE ÁREA ====================================
+// Los trabajos sobre un área van de uno en uno (cron, arranque, /admin/refresh y vigilancia): si dos se
+// cruzaran, el que empezó antes podría escribir un paquete anterior encima del nuevo.
+const colaArea = new Map();
+function enTurno(area, trabajo) {
+  const turno = (colaArea.get(area) || Promise.resolve()).then(trabajo);
+  colaArea.set(area, turno.catch(() => {}));
+  return turno;
+}
+function refreshArea(area) { return enTurno(area, () => refrescaPorLasDosVias(area)); }
+
+// Vigilancia: la web publica cada paquete en cuanto AEMET lo elabora, y mirar el canal no gasta cupo de
+// OpenData. Si hay uno más nuevo que el que tenemos, se carga ya, sin esperar al cron ni a la otra vía.
+// Si no lo hay no toca nada: renovar la hora de lo comprobado sigue siendo cosa del cron.
+let vigilando = false;
+async function vigilaWeb() {
+  if (vigilando) return;
+  vigilando = true;
+  try {
+    for (const area of AREAS) {
+      try {
+        const anuncio = await anuncioWeb(area);
+        const esNuevo = () => anuncio.elaborado > (ultimoPaquete.get(area)?.elaborado ?? -1);
+        if (!esNuevo()) continue;
+        await enTurno(area, async () => {
+          if (!esNuevo()) return; // lo ha cargado el cron mientras esperaba el turno
+          await refrescarDesde(area, anuncio, nowMs(), 1);
+          anotaVia(area, 'web', null, anuncio.elaborado);
+          console.log(`[VIGILA] area=${area} paquete nuevo de ${new Date(anuncio.elaborado).toISOString()}, cargado`
+            + ` ${Math.round((nowMs() - anuncio.elaborado) / 1000)} s después de elaborarse`);
+        });
+      } catch (e) {
+        console.warn(`[VIGILA] area=${area} ${errMsg(e)}`);
+      }
+    }
+  } finally {
+    vigilando = false;
+  }
+}
+
+async function refrescaPorLasDosVias(area) {
+  const startedMs = nowMs();
+  const { anuncios, errores } = await buscarAnuncios(area);
+  const txtHora = (a) => a?.elaborado ? new Date(a.elaborado).toISOString() : (a ? 'sin_hora' : 'fallo');
+  const deVia = (via) => anuncios.find(a => a.via === via);
+
+  // Nunca se cambia un paquete por otro anterior: si solo contesta la vía que va retrasada, se conserva
+  // lo que hay y no se renueva su hora (no se ha comprobado que siga vigente).
+  const tenemos = ultimoPaquete.get(area)?.elaborado ?? null;
+  const candidatos = anuncios
+    .filter(a => {
+      if (tenemos === null || a.elaborado === null || a.elaborado >= tenemos) return true;
+      errores.set(a.via, `paquete de ${txtHora(a)}, anterior al que ya tenemos`);
+      return false;
+    })
+    .sort((a, b) => ((b.elaborado ?? -1) - (a.elaborado ?? -1))
+      || (VIAS.findIndex(v => v[0] === a.via) - VIAS.findIndex(v => v[0] === b.via)));
+
+  let resultado = null;
+  let usada = null;
+  for (let i = 0; i < candidatos.length && !resultado; i++) {
+    const quedaOtra = i < candidatos.length - 1;
+    try {
+      // Si queda otra vía, un solo reintento: es mejor probar con ella que insistir.
+      resultado = await refrescarDesde(area, candidatos[i], startedMs, quedaOtra ? 1 : 4);
+      usada = candidatos[i].via;
+    } catch (e) {
+      errores.set(candidatos[i].via, errMsg(e));
+    }
+  }
+
+  for (const [via] of VIAS) anotaVia(area, via, errores.get(via) || null, deVia(via)?.elaborado);
+  console.log(`[VIAS] area=${area} ${VIAS.map(([via]) => `${via}=${txtHora(deVia(via))}`).join(' ')} usada=${usada || 'ninguna'}`
+    + (errores.size ? ` errores=${JSON.stringify(Object.fromEntries(errores))}` : ''));
+  if (!resultado) throw new Error(VIAS.map(([via]) => `${via}: ${errores.get(via)}`).join('; '));
+  return resultado;
+}
+
+async function refrescarDesde(area, anuncio, startedMs, reintentos) {
+  const { via, urlCatalogo, urlDatos, urlMetadatos, elaborado } = anuncio;
 
   const previo = ultimoPaquete.get(area);
   const mismaUrl = !!previo && previo.urlDatos === urlDatos;
@@ -417,12 +590,12 @@ async function refreshArea(area) {
       entry.fetchedAt = ahoraMs;
       if (entry.payload?.query) entry.payload.query.last_success_at = ahoraIso;
     }
-    console.log(`[PAQUETE] area=${area} paquete=${paquete} url=igual descarga=no`);
+    console.log(`[PAQUETE] area=${area} via=${via} paquete=${paquete} url=igual descarga=no`);
     areaOkMs.set(areaCode, ahoraMs);
-    return { area, unchanged: true, filesCount: previo.filesCount, zones: previo.zones, ms: nowMs() - startedMs };
+    return { area, via, unchanged: true, filesCount: previo.filesCount, zones: previo.zones, ms: nowMs() - startedMs };
   }
 
-  const dataBuf = await tryFetchBuffer(urlDatos);
+  const dataBuf = await tryFetchBuffer(urlDatos, reintentos);
 
   // Extraemos (TAR o XML suelto)
   let entries = [];
@@ -445,8 +618,9 @@ async function refreshArea(area) {
     area,
     url_catalogo: redactKey(urlCatalogo),
     url_datos: urlDatos,
-    url_metadatos: cat?.metadatos || null,
-    last_success_at: nowIso
+    url_metadatos: urlMetadatos,
+    last_success_at: nowIso,
+    via
   };
 
   if (isTar) {
@@ -607,7 +781,7 @@ async function refreshArea(area) {
   // primera descarga. Una vez confirmado, lo sigue estando mientras no cambie.
   const confirmada = mismoPaquete
     && (previo.confirmada || (nowMs() - previo.vistaMs) / 1000 >= CONFIRM_MIN_SECONDS);
-  console.log(`[PAQUETE] area=${area} paquete=${paquete} url=${urlTxt} contenido=${contenidoTxt} descarga=si`
+  console.log(`[PAQUETE] area=${area} via=${via} paquete=${paquete} url=${urlTxt} contenido=${contenidoTxt} descarga=si`
     + ` tar=${isTar ? 'si' : 'no'} ficheros=${filesCount} zonas=${pendingByZona.size}`
     + ` bytes=${dataBuf.length} huella=${huella.slice(0, 8)} confirmado=${confirmada ? 'si' : 'no'}`);
   if (mismaUrl && previo.huella !== huella) {
@@ -619,10 +793,10 @@ async function refreshArea(area) {
   // Se apunta el paquete solo al final, con la caché ya escrita: si la descarga falla, llega vacía
   // o ilegible, o el procesado lanza un error, no se apunta nada y el siguiente refresco lo vuelve
   // a descargar. Por eso lo apuntado es siempre una descarga con avisos legibles.
-  ultimoPaquete.set(area, { urlDatos, huella, descargadoMs: nowMs(), vistaMs, filesCount, zones: pendingByZona.size, confirmada });
+  ultimoPaquete.set(area, { via, elaborado: elaborado ?? previo?.elaborado ?? null, urlDatos, huella, descargadoMs: nowMs(), vistaMs, filesCount, zones: pendingByZona.size, confirmada });
   areaOkMs.set(String(area).padStart(2, '0'), nowMs());
 
-  return { area, filesCount, zones: pendingByZona.size, ms: nowMs() - startedMs };
+  return { area, via, filesCount, zones: pendingByZona.size, ms: nowMs() - startedMs };
 
   // ================== upsertZona: ACUMULA EN pendingByZona ==================
   function upsertZona(zona, nuevosAvisos, fileList, ctxQuery) {
@@ -694,7 +868,12 @@ app.get('/health', (req, res) => {
     last_refresh_at: last.attempt,
     last_refresh_ok: last.ok,
     last_refresh_error,
-    last_refresh_error_explained
+    last_refresh_error_explained,
+    // Por área: de qué vía son los avisos que se sirven, cuándo los elaboró AEMET y cómo va cada vía
+    areas: Object.fromEntries([...estadoVias].map(([area, vias]) => {
+      const p = ultimoPaquete.get(area);
+      return [area, { via: p?.via ?? null, elaborado: p?.elaborado ? new Date(p.elaborado).toISOString() : null, vias }];
+    }))
   });
 });
 
@@ -851,10 +1030,14 @@ app.listen(PORT, () => {
       : 'activado, pero FORCE_DOWNLOAD_SECONDS no es mayor que 0: se descarga siempre')}`);
   // Precarga: tras un deploy/reinicio la caché en memoria queda vacía; en vez de
   // esperar al siguiente cron (hasta 30 min de 503 cache_miss), refrescamos ya.
-  if (AEMET_API_KEY && AREAS.length) {
+  if ((AEMET_API_KEY || AEMET_WEB_URL) && AREAS.length) {
     refreshAllAreas()
       .then(results => console.log('[BOOT] Precarga de caché:', JSON.stringify(results)))
       .catch(e => console.error('[BOOT] Precarga fallida:', errMsg(e)));
+  }
+  if (AEMET_WEB_URL && VIGILA_WEB_SEGUNDOS > 0 && AREAS.length) {
+    setInterval(vigilaWeb, VIGILA_WEB_SEGUNDOS * 1000);
+    console.log(`[VIGILA] se mira el canal web de AEMET cada ${VIGILA_WEB_SEGUNDOS} s`);
   }
 });
 
